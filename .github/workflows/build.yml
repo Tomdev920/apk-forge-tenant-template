@@ -1,0 +1,273 @@
+name: Build APK
+
+run-name: staging-build-${{ inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Build id sent by the web page
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-build-staging
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate the build id
+        env:
+          BUILD_ID_IN: ${{ inputs.build_id }}
+        run: |
+          set -euo pipefail
+          case "$BUILD_ID_IN" in
+            ''|*[!A-Za-z0-9_-]*)
+              echo "::error::Invalid build id: only letters, digits, - and _ are allowed."
+              exit 1
+              ;;
+          esac
+          if [ "${#BUILD_ID_IN}" -gt 64 ]; then
+            echo "::error::Invalid build id: longer than 64 characters."
+            exit 1
+          fi
+          echo "BUILD_ID=$BUILD_ID_IN" >> "$GITHUB_ENV"
+          echo "Build id: $BUILD_ID_IN"
+
+      - name: Fetch uploaded project
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 -q origin dist
+          if git show "FETCH_HEAD:upload/${BUILD_ID}.zip" > /tmp/project.zip 2>/dev/null; then
+            echo "Upload: upload/${BUILD_ID}.zip"
+          elif git show "FETCH_HEAD:project.zip" > /tmp/project.zip 2>/dev/null; then
+            echo "::warning::This build came from a page that still uploads to the old path (project.zip). The build itself is fine; reload the page so the next one uses its own upload."
+            echo "Upload: project.zip (legacy path)"
+          else
+            echo "::error::No uploaded project found for this build on the dist branch. Start the build again from the page."
+            exit 1
+          fi
+          ls -l /tmp/project.zip
+          rm -rf work && mkdir -p work
+          unzip -q /tmp/project.zip -d work
+          ROOT="$(dirname "$(find work -name pubspec.yaml -not -path '*/.git/*' | head -n1)")"
+          if [ -z "$ROOT" ] || [ ! -f "$ROOT/pubspec.yaml" ]; then
+            echo "::error::The uploaded zip has no pubspec.yaml, so it is not a Flutter project."
+            exit 1
+          fi
+          echo "PROJECT_ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
+          echo "Project root: $ROOT"
+
+      - name: Choose the Flutter version for this project
+        id: pick
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          python3 - <<'PY' > /tmp/pick.txt
+          import json, re, urllib.request
+
+          def parse(v):
+              nums = [int(x) for x in re.findall(r'\d+', v or '')][:3]
+              while len(nums) < 3:
+                  nums.append(0)
+              return tuple(nums)
+
+          pubspec = open('pubspec.yaml', encoding='utf-8').read()
+          block = ''
+          m = re.search(r'^environment:[ \t]*\n((?:[ \t]+.*\n|\s*\n)*)', pubspec, re.M)
+          if m:
+              block = m.group(1)
+          m2 = re.search(r'^[ \t]+sdk:[ \t]*([^#\n]+)', block, re.M)
+          constraint = m2.group(1).strip().strip('"\'') if m2 else ''
+
+          def allows(version, text):
+              for token in text.replace(',', ' ').split():
+                  token = token.strip()
+                  if not token:
+                      continue
+                  if token.startswith('^'):
+                      base = parse(token[1:])
+                      if not (version >= base and version[0] == base[0]):
+                          return False
+                  elif token.startswith('>='):
+                      if not version >= parse(token[2:]):
+                          return False
+                  elif token.startswith('<='):
+                      if not version <= parse(token[2:]):
+                          return False
+                  elif token.startswith('>'):
+                      if not version > parse(token[1:]):
+                          return False
+                  elif token.startswith('<'):
+                      if not version < parse(token[1:]):
+                          return False
+              return True
+
+          url = 'https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json'
+          data = json.load(urllib.request.urlopen(url, timeout=60))
+          releases = [r for r in data['releases']
+                      if r.get('channel') == 'stable' and r.get('dart_sdk_version')]
+          releases.sort(key=lambda r: r.get('release_date', ''), reverse=True)
+          newest = releases[0]
+
+          chosen, why = newest, 'no Dart SDK constraint in pubspec.yaml, so current stable'
+          if constraint:
+              matches = [r for r in releases if allows(parse(r['dart_sdk_version']), constraint)]
+              if matches:
+                  chosen = matches[0]
+                  why = 'pubspec.yaml asks for Dart %s' % constraint
+              else:
+                  why = 'no stable Flutter matches Dart %s, so current stable' % constraint
+
+          print(chosen['version'])
+          print(chosen['dart_sdk_version'])
+          print(why)
+          PY
+          VERSION="$(sed -n 1p /tmp/pick.txt)"
+          DART="$(sed -n 2p /tmp/pick.txt)"
+          WHY="$(sed -n 3p /tmp/pick.txt)"
+          echo "Flutter $VERSION (Dart $DART) because $WHY"
+          echo "flutter_version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.pick.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          NAME="$(grep -m1 '^name:' pubspec.yaml | sed 's/^name:[[:space:]]*//' | tr -d "\"'" | tr -d '\r')"
+          [ -n "$NAME" ] || NAME="flutter_app"
+          flutter --version
+          if [ ! -d android ]; then
+            echo "The zip has no android/ folder, generating one with the chosen Flutter"
+            flutter create --platforms=android --project-name "$NAME" .
+          fi
+          flutter pub get
+          set +e
+          flutter build apk --release 2>&1 | tee /tmp/build1.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$STATUS" -eq 0 ]; then
+            echo "PATH=project: built with the project's own android/ folder"
+            exit 0
+          fi
+          if grep -qiE '\.dart:[0-9]+:[0-9]+: ?([Ee]rror|error)|Target kernel_snapshot failed|Compilation failed' /tmp/build1.log; then
+            echo "::error::The Dart code itself does not compile, so this is a problem in the project and regenerating the Android folder cannot fix it. See the errors above."
+            exit "$STATUS"
+          fi
+          if grep -qiE 'BUILD FAILED|FAILURE: Build failed|Execution failed for task|Gradle task .* failed with exit code|gradle version|Android Gradle Plugin|Language version|requires Gradle|minimum supported version|compileSdk|minSdk|app_plugin_loader|plugins block' /tmp/build1.log; then
+            echo "::notice::The build failed on the Gradle side, which usually means the project's android/ folder does not match the chosen Flutter; regenerating it from templates and retrying once"
+            if [ -d android ]; then mv android "/tmp/android-original-$$"; fi
+            flutter create --platforms=android --project-name "$NAME" .
+            flutter pub get
+            flutter build apk --release
+            echo "PATH=regenerated: built after regenerating android/ from the chosen Flutter templates"
+          else
+            echo "::error::The build failed for a reason unrelated to the Android toolchain; see the log above"
+            exit "$STATUS"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.build_id }}
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish APK to dist branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK="$(find "$PROJECT_ROOT/build/app/outputs" -name '*.apk' | head -n1)"
+          [ -n "$APK" ] || { echo "::error::No APK was produced."; exit 1; }
+          BYTES="$(stat -c%s "$APK")"
+          OUT="$(mktemp -d)"
+          cd "$OUT"
+          git init -q .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin dist
+          git checkout -q -B dist FETCH_HEAD
+          ID="$BUILD_ID"
+          mkdir -p upload
+          cp "$APK" "upload/${ID}.apk"
+          cp "$APK" app-release.apk
+          printf '{"build_id":"%s","ok":true,"bytes":%s,"finished":"%s"}\n' \
+            "$ID" "$BYTES" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > status.json
+          rm -f "upload/${ID}.zip"
+          ORDER=upload/order.txt
+          touch "$ORDER"
+          grep -vx "$ID" "$ORDER" > /tmp/order.tmp || true
+          echo "$ID" >> /tmp/order.tmp
+          tail -n 5 /tmp/order.tmp > "$ORDER"
+          for f in upload/*.apk; do
+            [ -e "$f" ] || continue
+            grep -qx "$(basename "$f" .apk)" "$ORDER" || rm -f "$f"
+          done
+          publish() {
+            git add -A
+            if git diff --cached --quiet; then
+              echo "Nothing new to publish"
+              return 2
+            fi
+            git -c user.name=apk-forge -c user.email=actions@users.noreply.github.com commit -q -m "build ${ID}"
+            git push -q origin dist
+          }
+          if publish; then
+            echo "Pushed"
+          else
+            RC=$?
+            if [ "$RC" -eq 2 ]; then
+              exit 0
+            fi
+            echo "Push was rejected; refreshing dist and trying again"
+            for attempt in 2 3; do
+              sleep $((attempt * 3))
+              git fetch -q --depth=1 origin dist
+              git checkout -q -B dist FETCH_HEAD
+              mkdir -p upload
+              cp "$APK" "upload/${ID}.apk"
+              cp "$APK" app-release.apk
+              printf '{"build_id":"%s","ok":true,"bytes":%s,"finished":"%s"}\n' \
+                "$ID" "$BYTES" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > status.json
+              rm -f "upload/${ID}.zip"
+              grep -vx "$ID" upload/order.txt 2>/dev/null > /tmp/order.tmp || true
+              echo "$ID" >> /tmp/order.tmp
+              tail -n 5 /tmp/order.tmp > upload/order.txt
+              for f in upload/*.apk; do
+                [ -e "$f" ] || continue
+                grep -qx "$(basename "$f" .apk)" upload/order.txt || rm -f "$f"
+              done
+              if publish; then
+                echo "Pushed on attempt $attempt"
+                break
+              fi
+              if [ "$attempt" = "3" ]; then
+                echo "::error::Could not publish the APK after three attempts."
+                exit 1
+              fi
+            done
+          fi
+          echo "Published $(du -h "upload/${ID}.apk" | cut -f1) as upload/${ID}.apk; APKs kept: $(ls upload/*.apk 2>/dev/null | wc -l)"
