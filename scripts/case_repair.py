@@ -145,12 +145,14 @@ def main(argv):
             missing.append(want)
             print('no unique match for %s (%d candidates)' % (want, len(matches)))
 
-    with open('/tmp/case-fixed.txt', 'w') as f:
-        f.write('\n'.join(fixed))
-    with open('/tmp/case-missing.txt', 'w') as f:
-        f.write('\n'.join(missing))
-    with open('/tmp/case-package.txt', 'w') as f:
-        f.write('\n'.join('%s\t%s' % (p, path) for p, path in package))
+    def write_lines(path, rows):
+        with open(path, 'w') as f:
+            for row in rows:
+                f.write(row + '\n')
+
+    write_lines('/tmp/case-fixed.txt', fixed)
+    write_lines('/tmp/case-missing.txt', missing)
+    write_lines('/tmp/case-package.txt', ['%s\t%s' % (p, path) for p, path in package])
     print('fixed=%d unresolved=%d in_package=%d'
           % (len(fixed), len(missing), len(package)))
     return 0
