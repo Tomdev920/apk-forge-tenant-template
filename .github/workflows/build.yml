@@ -1,6 +1,6 @@
 name: Build APK
 
-run-name: staging-build-${{ inputs.build_id }}
+run-name: build-${{ inputs.build_id }}
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: apk-build-staging
+  group: apk-build
   cancel-in-progress: false
 
 jobs:
@@ -56,6 +56,13 @@ jobs:
           else
             echo "::error::No uploaded project found for this build on the dist branch. Start the build again from the page."
             exit 1
+          fi
+          if git show "FETCH_HEAD:upload/${BUILD_ID}.png" > /tmp/icon.tmp 2>/dev/null; then
+            mv /tmp/icon.tmp /tmp/icon.png
+            echo "Icon: upload/${BUILD_ID}.png"
+            ls -l /tmp/icon.png
+          else
+            rm -f /tmp/icon.tmp
           fi
           ls -l /tmp/project.zip
           rm -rf work && mkdir -p work
@@ -129,15 +136,35 @@ jobs:
               else:
                   why = 'no stable Flutter matches Dart %s, so current stable' % constraint
 
+          fallback = ''
+          if constraint and len(matches) > 1:
+              fallback = matches[-1]
+          ladder = []
+          if constraint and matches:
+              n = len(matches)
+              seen = set()
+              for i in (n // 4, n // 2, (3 * n) // 4, n - 1):
+                  v = matches[i]['version']
+                  if v not in seen:
+                      seen.add(v)
+                      ladder.append(v)
           print(chosen['version'])
           print(chosen['dart_sdk_version'])
           print(why)
+          print(fallback['version'] if fallback else '')
+          print(','.join(ladder))
           PY
           VERSION="$(sed -n 1p /tmp/pick.txt)"
           DART="$(sed -n 2p /tmp/pick.txt)"
           WHY="$(sed -n 3p /tmp/pick.txt)"
+          FALLBACK="$(sed -n 4p /tmp/pick.txt)"
           echo "Flutter $VERSION (Dart $DART) because $WHY"
+          if [ -n "$FALLBACK" ]; then
+            echo "Older Flutter kept as a fallback if a dependency does not compile: $FALLBACK"
+          fi
           echo "flutter_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "fallback_version=$FALLBACK" >> "$GITHUB_OUTPUT"
+          echo "fallback_versions=$(sed -n 5p /tmp/pick.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -152,6 +179,38 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Prepare the uploaded app icon
+        run: |
+          set -euo pipefail
+          [ -f /tmp/icon.png ] || { echo "No icon uploaded; the project's own icon is left alone"; exit 0; }
+          sudo apt-get update -qq >/dev/null 2>&1 || true
+          sudo apt-get install -y -qq imagemagick >/dev/null 2>&1 || true
+          W="$(identify -format '%w' /tmp/icon.png)"
+          H="$(identify -format '%h' /tmp/icon.png)"
+          if [ "$W" != "$H" ]; then
+            echo "::error::The uploaded icon is not square ($W x $H)."
+            exit 1
+          fi
+          IM=convert
+          command -v convert >/dev/null 2>&1 || IM=magick
+          RESOUT=/tmp/icon/res
+          rm -rf /tmp/icon && mkdir -p "$RESOUT"
+          for PAIR in mdpi:48:108 hdpi:72:162 xhdpi:96:216 xxhdpi:144:324 xxxhdpi:192:432; do
+            D="${PAIR%%:*}"; REST="${PAIR#*:}"; S="${REST%%:*}"; F="${REST##*:}"
+            mkdir -p "$RESOUT/mipmap-$D"
+            "$IM" /tmp/icon.png -resize "${S}x${S}" -strip "$RESOUT/mipmap-$D/ic_launcher.png"
+            cp "$RESOUT/mipmap-$D/ic_launcher.png" "$RESOUT/mipmap-$D/ic_launcher_round.png"
+            INNER=$(( F * 66 / 100 ))
+            "$IM" /tmp/icon.png -resize "${INNER}x${INNER}" -background none -gravity center -extent "${F}x${F}" -strip "$RESOUT/mipmap-$D/ic_launcher_foreground.png"
+          done
+          mkdir -p "$RESOUT/mipmap-anydpi-v26" "$RESOUT/values"
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">' '    <background android:drawable="@color/ic_launcher_background"/>' '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>' '</adaptive-icon>' > "$RESOUT/mipmap-anydpi-v26/ic_launcher.xml"
+          cp "$RESOUT/mipmap-anydpi-v26/ic_launcher.xml" "$RESOUT/mipmap-anydpi-v26/ic_launcher_round.xml"
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<resources>' '    <color name="ic_launcher_background">#FFFFFF</color>' '</resources>' > "$RESOUT/values/ic_launcher_background.xml"
+          printf '%s\n' 'set -e' 'RES="$PROJECT_ROOT/android/app/src/main/res"' 'mkdir -p "$RES"' 'cp -R /tmp/icon/res/. "$RES/"' > /tmp/apply_icon.sh
+          chmod +x /tmp/apply_icon.sh
+          echo "Icon prepared for every density plus an adaptive icon"
+
       - name: Build release APK
         run: |
           set -euo pipefail
@@ -162,6 +221,7 @@ jobs:
           if [ ! -d android ]; then
             echo "The zip has no android/ folder, generating one with the chosen Flutter"
             flutter create --platforms=android --project-name "$NAME" .
+            if [ -f /tmp/apply_icon.sh ]; then bash /tmp/apply_icon.sh; fi
           fi
           flutter pub get
           set +e
@@ -170,6 +230,7 @@ jobs:
           set -e
           if [ "$STATUS" -eq 0 ]; then
             echo "PATH=project: built with the project's own android/ folder"
+            touch "$GITHUB_WORKSPACE/.build-ok"
             exit 0
           fi
           if grep -qiE '\.dart:[0-9]+:[0-9]+: ?([Ee]rror|error)|Target kernel_snapshot failed|Compilation failed' /tmp/build1.log; then
@@ -180,15 +241,75 @@ jobs:
             echo "::notice::The build failed on the Gradle side, which usually means the project's android/ folder does not match the chosen Flutter; regenerating it from templates and retrying once"
             if [ -d android ]; then mv android "/tmp/android-original-$$"; fi
             flutter create --platforms=android --project-name "$NAME" .
+            if [ -f /tmp/apply_icon.sh ]; then bash /tmp/apply_icon.sh; fi
             flutter pub get
-            flutter build apk --release
-            echo "PATH=regenerated: built after regenerating android/ from the chosen Flutter templates"
+            set +e
+            flutter build apk --release 2>&1 | tee /tmp/build2.log
+            STATUS2=${PIPESTATUS[0]}
+            set -e
+            if [ "$STATUS2" -eq 0 ]; then
+              echo "PATH=regenerated: built after regenerating android/ from the chosen Flutter templates"
+              touch "$GITHUB_WORKSPACE/.build-ok"
+              exit 0
+            fi
+            FALLBACK_VERSION="$(sed -n 4p /tmp/pick.txt 2>/dev/null || true)"
+            if [ -n "$FALLBACK_VERSION" ] && grep -qiE '\.pub-cache|package:[^ ]*:[0-9]+:[0-9]+: ?[Ee]rror' /tmp/build2.log; then
+              echo "::notice::The build now fails inside a dependency, which usually means the package is too old for the chosen Flutter. Retrying once with the oldest Flutter that still satisfies the project's Dart constraint."
+              sed -n 5p /tmp/pick.txt > "$GITHUB_WORKSPACE/.ladder"
+              touch "$GITHUB_WORKSPACE/.retry-older"
+              exit 0
+            fi
+            echo "::error::The build failed after regenerating android/; see the log above."
+            exit "$STATUS2"
           else
             echo "::error::The build failed for a reason unrelated to the Android toolchain; see the log above"
             exit "$STATUS"
           fi
 
+      - name: Retry with older Flutter versions
+        if: ${{ hashFiles('.retry-older') != '' }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          NAME="$(grep -m1 '^name:' pubspec.yaml | sed 's/^name:[[:space:]]*//' | tr -d "\"'" | tr -d '\r')"
+          [ -n "$NAME" ] || NAME="flutter_app"
+          BASE="https://storage.googleapis.com/flutter_infra_release/releases"
+          IFS=',' read -ra CANDIDATES <<< "$(cat "$GITHUB_WORKSPACE/.ladder")"
+          for VERSION in "${CANDIDATES[@]}"; do
+            [ -n "$VERSION" ] || continue
+            echo "::notice::Trying Flutter $VERSION for this project"
+            ARCHIVE="$(python3 -c 'import json,sys,urllib.request as u; d=json.load(u.urlopen("https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json",timeout=60)); print(next((r["archive"] for r in d["releases"] if r.get("version")==sys.argv[1] and r.get("channel")=="stable"), ""))' "$VERSION")"
+            [ -n "$ARCHIVE" ] || { echo "No stable release found for Flutter $VERSION"; continue; }
+            rm -rf /tmp/flutter-sdk /tmp/flutter.pkg
+            curl -fsSL "$BASE/$ARCHIVE" -o /tmp/flutter.pkg
+            case "$ARCHIVE" in
+              *.zip) unzip -q /tmp/flutter.pkg -d /tmp/flutter-sdk ;;
+              *.tar.xz) mkdir -p /tmp/flutter-sdk && tar -xJf /tmp/flutter.pkg -C /tmp/flutter-sdk ;;
+              *) echo "Unknown archive type: $ARCHIVE"; continue ;;
+            esac
+            export PATH="/tmp/flutter-sdk/flutter/bin:$PATH"
+            flutter --version
+            flutter clean || true
+            rm -rf android
+            flutter create --platforms=android --project-name "$NAME" .
+            if [ -f /tmp/apply_icon.sh ]; then bash /tmp/apply_icon.sh; fi
+            flutter pub get
+            set +e
+            flutter build apk --release
+            RC=$?
+            set -e
+            if [ "$RC" -eq 0 ]; then
+              echo "PATH=ladder: built with Flutter $VERSION"
+              touch "$GITHUB_WORKSPACE/.build-ok"
+              exit 0
+            fi
+            echo "Flutter $VERSION did not build this project; trying the next candidate"
+          done
+          echo "::error::None of the candidate Flutter versions built this project."
+          exit 1
+
       - name: Upload APK artifact
+        if: ${{ hashFiles('.build-ok') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ inputs.build_id }}
@@ -197,6 +318,7 @@ jobs:
           retention-days: 7
 
       - name: Publish APK to dist branch
+        if: ${{ hashFiles('.build-ok') != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
